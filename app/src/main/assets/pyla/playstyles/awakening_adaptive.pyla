@@ -1,0 +1,90 @@
+{"name":"Awakening - Adaptive","description":"Adaptive spacing, deterministic local obstacle avoidance and conservative hold management.","brawlers":["all"],"gamemodes":["all"],"author":"PylaAndroid community"}
+# Android-only opt-in playstyle. All actions remain subject to native admission.
+# Positions and ranges use capture pixels; output vectors use reference pixels.
+def reference_move(dx, dy):
+    x = dx / width_ratio
+    y = dy / height_ratio
+    length = math.hypot(x, y)
+    if length <= 0.001:
+        return (0, 0)
+    return (x / length * JOYSTICK_RADIUS, y / length * JOYSTICK_RADIUS)
+
+def gas_cost(move, gas):
+    x = move[0] / JOYSTICK_RADIUS
+    y = move[1] / JOYSTICK_RADIUS
+    return max(0, -x) * gas.get("left", 0) + max(0, x) * gas.get("right", 0) + max(0, -y) * gas.get("up", 0) + max(0, y) * gas.get("down", 0)
+
+def checked_move(wanted, gas):
+    if abs(wanted[0]) + abs(wanted[1]) < 0.001:
+        return (0, 0)
+    # Prefer direct or modest deviations. Never choose a blocked or backwards fallback.
+    for angle in [0, 0.3926990817, -0.3926990817, 0.7853981634, -0.7853981634, 1.1780972451, -1.1780972451]:
+        candidate = rotate_movement(wanted, angle)
+        capture = (candidate[0] * width_ratio, candidate[1] * height_ratio)
+        if gas_cost(candidate, gas) <= 0.01 and not is_path_blocked(player_data, capture, walls):
+            return candidate
+    return (0, 0)
+
+now = time.time()
+player = get_entity_pos(player_data)
+safe_range, attack_range, super_range = get_brawler_range(brawler)
+# The native attack selector prefers visible lines of sight. For spacing, use
+# the nearest detected enemy regardless of walls (the teammate helper is distance-only).
+target, target_distance = find_closest_enemy(enemy_data, player, walls, "attack")
+threat, threat_distance = find_closest_teammate(enemy_data, player, walls)
+ally, ally_distance = find_closest_teammate(teammate_data, player, walls)
+gas = is_there_poison_gas(player_data)
+gas_x = gas.get("left", 0) - gas.get("right", 0)
+gas_y = gas.get("up", 0) - gas.get("down", 0)
+gas_near = gas.get("left", 0) + gas.get("right", 0) + gas.get("up", 0) + gas.get("down", 0) > 0
+wanted = (0, 0)
+if gas_near:
+    wanted = reference_move(gas_x, gas_y)
+elif attack_range > 0 and threat is not None and threat_distance is not None:
+    # Catalog safe range determines the lower bound; keep the upper bound
+    # inside attack range so the policy does not create an out-of-range dead zone.
+    lower = max(attack_range * 0.22, min(safe_range, attack_range * 0.78))
+    upper = min(attack_range * 0.96, max(lower + attack_range * 0.16, attack_range * 0.55))
+    tx = threat[0] - player[0]
+    ty = threat[1] - player[1]
+    if threat_distance < lower:
+        wanted = reference_move(-tx, -ty)
+    elif threat_distance > upper:
+        wanted = reference_move(tx, ty)
+    elif not is_enemy_hittable(player, threat, walls, "attack"):
+        # Try a lateral position when the close target is behind a wall.
+        radial = reference_move(tx, ty)
+        wanted = rotate_movement(radial, 1.5707963268)
+        if int(now / 2) % 2 == 1:
+            wanted = rotate_movement(radial, -1.5707963268)
+    else:
+        # Hold range with deterministic alternating lateral movement.
+        radial = reference_move(tx, ty)
+        wanted = rotate_movement(radial, 1.5707963268)
+        if int(now / 2) % 2 == 1:
+            wanted = rotate_movement(radial, -1.5707963268)
+elif ally is not None and ally_distance is not None and ally_distance > TILE_SIZE * 3:
+    wanted = reference_move(ally[0] - player[0], ally[1] - player[1])
+# No observed goal, or no safe direction: release the joystick rather than wander.
+movement = checked_move(wanted, gas)
+
+# Use only observed, hittable targets within the known attack range.
+can_attack = False
+if attack_range > 0 and target is not None and target_distance is not None:
+    can_attack = target_distance <= attack_range and is_enemy_hittable(player, target, walls, "attack")
+info = brawlers_info.get(brawler, {})
+needs_hold = must_brawler_hold_attack(brawler)
+hold_started = persistent_data.get("time_since_holding_attack")
+hold_duration = max(0.1, (info.get("hold_attack", 0) or 0) + seconds_to_hold_attack_after_reaching_max)
+if hold_started is not None:
+    if not can_attack or not needs_hold or now < hold_started or now - hold_started >= hold_duration:
+        attack(touch_up=True, touch_down=False)
+        persistent_data["time_since_holding_attack"] = None
+elif can_attack:
+    if needs_hold:
+        attack(touch_up=False, touch_down=True)
+        persistent_data["time_since_holding_attack"] = now
+    else:
+        attack()
+# Gadgets, supers and hypercharge deliberately remain manual: no health,
+# per-ability utility or objective state is available in this context.
