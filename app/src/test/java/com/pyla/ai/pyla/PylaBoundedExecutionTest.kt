@@ -79,6 +79,8 @@ class PylaBoundedExecutionTest {
         ctx["JOYSTICK_RADIUS"] = joystick
         ctx["width"] = 1920L
         ctx["height"] = 1080L
+        ctx["width_ratio"] = 1.0
+        ctx["height_ratio"] = 1.0
         ctx["debug"] = false
         ctx["seconds_to_hold_attack_after_reaching_max"] = 0.0
         ctx["persistent_data"] = persistent
@@ -143,7 +145,7 @@ class PylaBoundedExecutionTest {
         ctx["is_enemy_hittable"] = NativeFn("is_enemy_hittable") { _, _ -> true }
         ctx["rotate_movement"] = NativeFn("rotate_movement") { a, _ ->
             val m = pairArg(a[0]) ?: (0.0 to 0.0)
-            val r = Math.toRadians(Py.toDouble(a[1]))
+            val r = Py.toDouble(a[1])
             tup((m.first * Math.cos(r) - m.second * Math.sin(r)) to (m.first * Math.sin(r) + m.second * Math.cos(r)))
         }
         return ctx
@@ -375,7 +377,7 @@ class PylaBoundedExecutionTest {
         assertTrue("bundled asset directory must exist: $dir", dir.isDirectory)
         val files = (dir.listFiles { f -> f.isFile && f.name.endsWith(".pyla") } ?: emptyArray())
             .sortedBy { it.name }
-        assertEquals("six bundled playstyles", 6, files.size)
+        assertEquals("seven bundled playstyles", 7, files.size)
 
         val report = StringBuilder()
         for (f in files) {
@@ -391,4 +393,82 @@ class PylaBoundedExecutionTest {
         }
         println("BUNDLED-COMPAT\n$report")
     }
+
+    private fun awakening(): PylaScript {
+        val dir = File(System.getProperty("pyla.playstylesDir") ?: "src/main/assets/pyla/playstyles")
+        val file = File(dir, "awakening_adaptive.pyla")
+        return PylaScript.parseContent(file.name, file.readText())
+    }
+
+    @Test fun awakeningReleasesWithoutObservedGoal() {
+        val ctx = buildContext().toMutableMap()
+        ctx["enemy_data"] = PyList()
+        ctx["teammate_data"] = PyList()
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        assertEquals(0.0 to 0.0, pairOf(r.movement))
+    }
+
+    @Test fun awakeningNeverReturnsBlockedMovement() {
+        val ctx = buildContext().toMutableMap()
+        var probes = 0
+        ctx["is_path_blocked"] = NativeFn("is_path_blocked") { _, _ -> probes++; true }
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        assertEquals(0.0 to 0.0, pairOf(r.movement))
+        assertEquals(7, probes)
+    }
+
+    @Test fun awakeningRetreatsFromCloseThreatAndChecksCaptureSpace() {
+        val ctx = buildContext().toMutableMap()
+        ctx["width_ratio"] = 0.5
+        ctx["height_ratio"] = 0.75
+        ctx["enemy_data"] = PyList(mutableListOf<Any>(listOfNums(150.0, 100.0, 200.0, 150.0)))
+        var checked: Pair<Double, Double>? = null
+        ctx["is_path_blocked"] = NativeFn("is_path_blocked") { a, _ -> checked = pairOf(a[1]); false }
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        val v = requireNotNull(pairOf(r.movement))
+        assertEquals(-75.0, v.first, 1e-8)
+        assertEquals(0.0, v.second, 1e-8)
+        assertEquals(-37.5, requireNotNull(checked).first, 1e-8)
+    }
+
+    @Test fun awakeningGasOverridesThreatDirection() {
+        val ctx = buildContext().toMutableMap()
+        ctx["is_there_poison_gas"] = NativeFn("is_there_poison_gas") { _, _ ->
+            dictOf("left" to 9000L, "right" to 0L, "up" to 0L, "down" to 0L)
+        }
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        assertEquals(75.0 to 0.0, pairOf(r.movement))
+    }
+
+    @Test fun awakeningDoesNotAttackWithoutKnownRange() {
+        var calls = 0
+        val ctx = buildContext { calls++ }.toMutableMap()
+        ctx["get_brawler_range"] = NativeFn("get_brawler_range") { _, _ ->
+            PyList(mutableListOf<Any>(0L, 0L, 0L))
+        }
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        assertEquals(0, calls)
+    }
+
+    @Test fun awakeningReleasesHoldWhenTargetDisappears() {
+        val ctx = buildContext().toMutableMap()
+        ctx["enemy_data"] = PyList()
+        val persisted = ctx.getValue("persistent_data") as PyDict
+        persisted.map["time_since_holding_attack"] = 1.0
+        var released = false
+        ctx["attack"] = NativeFn("attack") { _, kw ->
+            released = kw["touch_up"] == true && kw["touch_down"] == false
+            PyNone
+        }
+        val r = awakening().runBounded(ctx)
+        assertEquals(PylaRunStatus.SUCCESS, r.status)
+        assertTrue(released)
+        assertSame(PyNone, persisted.map["time_since_holding_attack"])
+    }
+
 }
